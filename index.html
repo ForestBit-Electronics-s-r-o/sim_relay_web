@@ -24,7 +24,8 @@
   #rele { font-size: 40px; font-weight: 700; line-height: 1.1; margin: 28px 0 4px; }
   #rele.zap { color: var(--zap); }
   #zprava { min-height: 24px; margin: 0 0 20px; font-size: 14px; color: var(--tlumeny); }
-  #zprava.chyba { color: var(--chyba); }
+  #zprava.chyba, #chyba { color: var(--chyba); }
+  #chyba { margin: 0; }
   .tlacitka { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   button { font: inherit; font-weight: 600; min-height: 52px; border-radius: 8px; cursor: pointer;
            border: 1px solid var(--linka); background: transparent; color: var(--text); }
@@ -47,10 +48,10 @@
 <main>
   <h1>SIM Relay</h1>
   <form id="zadani" hidden>
-    <label>Kód relé
-      <input id="kod" type="password" required pattern="[A-Za-z0-9\-]{12,40}" autocomplete="off"
-             title="12 až 40 písmen bez diakritiky, číslic a pomlček"></label>
-    <button>Připojit</button>
+    <label>Heslo
+      <input id="heslo" type="password" required autocomplete="current-password"></label>
+    <button id="prihlasit">Přihlásit</button>
+    <p id="chyba" class="chyba" role="alert" hidden></p>
   </form>
   <div id="ovladani" hidden>
   <p id="spojeni">Připojuji se k serveru…</p>
@@ -60,15 +61,17 @@
     <button id="zap" disabled>Zapnout</button>
     <button id="vyp" disabled>Vypnout</button>
   </div>
-  <button id="zmenit">Zapomenout kód</button>
+  <button id="zmenit">Odhlásit</button>
   </div>
   <p class="poznamka">Zkušební provoz přes veřejný server. Nepoužívat se síťovým napětím 230 V.</p>
 </main>
 <script>
 // Veřejný testovací server: relé může spínat každý, kdo zná jeho kód.
-// Kód se zadává na stránce a zůstává v prohlížeči. Do tohoto souboru ho nepiš.
+// Kód je tu jen zašifrovaný heslem a po přihlášení zůstává v prohlížeči.
+// Heslo ani kód do tohoto souboru nepiš.
 const SERVER = 'wss://broker.hivemq.com:8884/mqtt';
 const ULOZENO = 'sim-relay-kod';
+const ZAMCENO = 'jp4Gh3HL4xAUhHSGAyHU0OlnzhD+wNVdYlRCcVLDo/1mTAnJ4dHxLyItiXzpjevpBPHjronYnWEjleG1pg==';  // sůl 16 B, IV 12 B, AES-GCM
 let KANAL = '';
 
 // ---------- Malý MQTT 3.1.1 klient (jen QoS 0) ----------
@@ -136,7 +139,7 @@ let server = false, online = null, rele = null, ceka = null;
 
 function vykresli() {
   $('spojeni').textContent = !server ? 'Připojuji se k serveru…'
-    : online ? 'Deska je online' : online === false ? 'Deska je offline' : 'Čekám na desku… Je kód správně?';
+    : online ? 'Deska je online' : online === false ? 'Deska je offline' : 'Čekám na desku…';
   $('rele').textContent = rele === 'ZAP' ? 'Zapnuto' : rele === 'VYP' ? 'Vypnuto' : '–';
   $('rele').className = rele === 'ZAP' ? 'zap' : '';
   $('zap').disabled = $('vyp').disabled = !server || !online || !!ceka;
@@ -174,10 +177,28 @@ $('zap').onclick = () => povel('ZAP');
 $('vyp').onclick = () => povel('VYP');
 
 // ---------- Kód relé ----------
-$('zadani').onsubmit = e => {
+async function odemkni(heslo) {
+  const d = Uint8Array.from(atob(ZAMCENO), z => z.charCodeAt(0));
+  const zaklad = await crypto.subtle.importKey('raw', new TextEncoder().encode(heslo), 'PBKDF2', false, ['deriveKey']);
+  const klic = await crypto.subtle.deriveKey(
+    { name: 'PBKDF2', hash: 'SHA-256', salt: d.slice(0, 16), iterations: 1000000 },
+    zaklad, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  return new TextDecoder().decode(
+    await crypto.subtle.decrypt({ name: 'AES-GCM', iv: d.slice(16, 28) }, klic, d.slice(28)));
+}
+$('zadani').onsubmit = async e => {
   e.preventDefault();
-  localStorage.setItem(ULOZENO, $('kod').value);
-  location.reload();
+  $('chyba').hidden = true;
+  $('prihlasit').disabled = true;
+  try {
+    localStorage.setItem(ULOZENO, await odemkni($('heslo').value.trim()));
+    location.reload();
+  } catch (x) {
+    $('chyba').textContent = x.name === 'OperationError' ? 'Nesprávné heslo.' : 'Přihlášení se nepovedlo: ' + x.message;
+    $('chyba').hidden = false;
+    $('prihlasit').disabled = false;
+    $('heslo').select();
+  }
 };
 $('zmenit').onclick = () => {
   localStorage.removeItem(ULOZENO);
