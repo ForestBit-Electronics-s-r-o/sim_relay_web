@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src wss://broker.hivemq.com:8884; form-action 'none'; base-uri 'none'">
+<title>SIM Relay</title>
+<style>
+  :root { color-scheme: light dark; --pozadi: #f3f5f4; --karta: #fff; --text: #17211d; --tlumeny: #5c6a64;
+          --linka: #d5dcd8; --zap: #0b7a4b; --chyba: #b3261e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --pozadi: #111614; --karta: #1a211e; --text: #e8eeeb; --tlumeny: #9aa8a1;
+            --linka: #33403a; --zap: #35b57c; --chyba: #ff8a80; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 16px;
+         background: var(--pozadi); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
+  main { width: 100%; max-width: 380px; background: var(--karta); border: 1px solid var(--linka);
+         border-radius: 12px; padding: 24px; }
+  h1 { font-size: 16px; font-weight: 600; margin: 0; }
+  #spojeni { color: var(--tlumeny); font-size: 14px; margin: 0; }
+  #rele { font-size: 40px; font-weight: 700; line-height: 1.1; margin: 28px 0 4px; }
+  #rele.zap { color: var(--zap); }
+  #zprava { min-height: 24px; margin: 0 0 20px; font-size: 14px; color: var(--tlumeny); }
+  #zprava.chyba { color: var(--chyba); }
+  .tlacitka { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  button { font: inherit; font-weight: 600; min-height: 52px; border-radius: 8px; cursor: pointer;
+           border: 1px solid var(--linka); background: transparent; color: var(--text); }
+  button:hover:enabled { border-color: var(--text); }
+  button:focus-visible { outline: 3px solid var(--zap); outline-offset: 2px; }
+  button:disabled { opacity: .45; cursor: default; }
+  form { display: grid; gap: 14px; margin-top: 20px; }
+  label { display: grid; gap: 4px; font-size: 14px; color: var(--tlumeny); }
+  input { font: inherit; font-size: 16px; min-height: 48px; padding: 0 12px; width: 100%; color: var(--text);
+          border: 1px solid var(--linka); border-radius: 8px; background: transparent; }
+  input:focus-visible { outline: 3px solid var(--zap); outline-offset: 1px; }
+  #zmenit { min-height: 44px; margin-top: 12px; width: 100%; border-color: transparent; font-weight: 400;
+          font-size: 14px; color: var(--tlumeny); }
+  .poznamka { margin: 20px 0 0; padding-top: 16px; border-top: 1px solid var(--linka); font-size: 13px;
+          color: var(--tlumeny); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>SIM Relay</h1>
+  <form id="zadani" hidden>
+    <label>Kód relé
+      <input id="kod" type="password" required pattern="[A-Za-z0-9\-]{12,40}" autocomplete="off"
+             title="12 až 40 písmen bez diakritiky, číslic a pomlček"></label>
+    <button>Připojit</button>
+  </form>
+  <div id="ovladani" hidden>
+  <p id="spojeni">Připojuji se k serveru…</p>
+  <p id="rele" aria-live="polite">–</p>
+  <p id="zprava" role="status"></p>
+  <div class="tlacitka">
+    <button id="zap" disabled>Zapnout</button>
+    <button id="vyp" disabled>Vypnout</button>
+  </div>
+  <button id="zmenit">Zapomenout kód</button>
+  </div>
+  <p class="poznamka">Zkušební provoz přes veřejný server. Nepoužívat se síťovým napětím 230 V.</p>
+</main>
+<script>
+// Veřejný testovací server: relé může spínat každý, kdo zná jeho kód.
+// Kód se zadává na stránce a zůstává v prohlížeči. Do tohoto souboru ho nepiš.
+const SERVER = 'wss://broker.hivemq.com:8884/mqtt';
+const ULOZENO = 'sim-relay-kod';
+let KANAL = '';
+
+// ---------- Malý MQTT 3.1.1 klient (jen QoS 0) ----------
+const doBajtu = s => [...new TextEncoder().encode(s)];
+const text = s => { const b = doBajtu(s); return [b.length >> 8, b.length & 255, ...b]; };
+function paket(typ, telo) {
+  const delka = [];
+  let n = telo.length;
+  do { let b = n % 128; n = Math.floor(n / 128); delka.push(n ? b | 128 : b); } while (n);
+  return new Uint8Array([typ, ...delka, ...telo]);
+}
+
+let ws, ping, posledniPrijem = 0, prijato = [];
+
+function pripoj() {
+  prijato = [];
+  posledniPrijem = Date.now();
+  ws = new WebSocket(SERVER, 'mqtt');
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => ws.send(paket(0x10, [...text('MQTT'), 4, 2, 0, 30,
+    ...text('web-' + Math.random().toString(16).slice(2, 12))]));
+  ws.onmessage = e => {
+    posledniPrijem = Date.now();
+    prijato.push(...new Uint8Array(e.data));
+    zpracuj();
+  };
+  ws.onclose = () => {
+    clearInterval(ping);
+    stavServeru(false);
+    setTimeout(pripoj, 3000);
+  };
+  ping = setInterval(() => {
+    if (Date.now() - posledniPrijem > 45000) ws.close();
+    else if (ws.readyState === WebSocket.OPEN) ws.send(paket(0xC0, []));
+  }, 15000);
+}
+
+function zpracuj() {
+  for (;;) {
+    let delka = 0, i = 1, b;
+    do {
+      if (i >= prijato.length) return;
+      b = prijato[i];
+      delka += (b & 127) * 128 ** (i - 1);
+      i++;
+    } while (b & 128);
+    if (prijato.length < i + delka) return;
+    const typ = prijato[0], telo = prijato.slice(i, i + delka);
+    prijato = prijato.slice(i + delka);
+    if (typ >> 4 === 2) {                                   // CONNACK
+      if (telo[1] !== 0) return ws.close();
+      ws.send(paket(0x82, [0, 1, ...text(KANAL + '/stav'), 0, ...text(KANAL + '/online'), 0]));
+      stavServeru(true);
+    } else if (typ >> 4 === 3) {                            // PUBLISH
+      const t = (telo[0] << 8) | telo[1];
+      const cti = x => new TextDecoder().decode(new Uint8Array(x));
+      zpravaZDesky(cti(telo.slice(2, 2 + t)), cti(telo.slice(2 + t)));
+    }
+  }
+}
+
+// ---------- Stránka ----------
+const $ = id => document.getElementById(id);
+let server = false, online = null, rele = null, ceka = null;
+
+function vykresli() {
+  $('spojeni').textContent = !server ? 'Připojuji se k serveru…'
+    : online ? 'Deska je online' : online === false ? 'Deska je offline' : 'Čekám na desku… Je kód správně?';
+  $('rele').textContent = rele === 'ZAP' ? 'Zapnuto' : rele === 'VYP' ? 'Vypnuto' : '–';
+  $('rele').className = rele === 'ZAP' ? 'zap' : '';
+  $('zap').disabled = $('vyp').disabled = !server || !online || !!ceka;
+}
+function zprava(t, chyba) {
+  $('zprava').textContent = t;
+  $('zprava').className = chyba ? 'chyba' : '';
+}
+function konecCekani() { clearTimeout(ceka); ceka = null; }
+
+function stavServeru(ok) {
+  server = ok;
+  if (!ok) { online = null; konecCekani(); }
+  vykresli();
+}
+function zpravaZDesky(kanal, data) {
+  if (kanal === KANAL + '/online') online = data === '1';
+  if (kanal === KANAL + '/stav') {
+    rele = data;
+    if (ceka) { konecCekani(); zprava('Potvrzeno deskou v ' + new Date().toLocaleTimeString('cs')); }
+  }
+  vykresli();
+}
+function povel(p) {
+  ws.send(paket(0x30, [...text(KANAL + '/povel'), ...doBajtu(p)]));  // bez retain
+  zprava('Posílám povel…');
+  ceka = setTimeout(() => {
+    ceka = null;
+    zprava('Deska povel nepotvrdila. Zobrazený stav nemusí platit.', true);
+    vykresli();
+  }, 15000);
+  vykresli();
+}
+$('zap').onclick = () => povel('ZAP');
+$('vyp').onclick = () => povel('VYP');
+
+// ---------- Kód relé ----------
+$('zadani').onsubmit = e => {
+  e.preventDefault();
+  localStorage.setItem(ULOZENO, $('kod').value);
+  location.reload();
+};
+$('zmenit').onclick = () => {
+  localStorage.removeItem(ULOZENO);
+  location.reload();
+};
+KANAL = localStorage.getItem(ULOZENO) || '';
+$('zadani').hidden = !!KANAL;
+$('ovladani').hidden = !KANAL;
+if (KANAL) pripoj();
+</script>
+</body>
+</html>
